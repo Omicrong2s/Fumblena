@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fumblena - chess hint helper</title>
+<style>
+  body { font-family: Arial, sans-serif; display: flex; flex-direction: column; align-items: center; margin: 20px; background: #fafafa; color: #222; }
+  #wrap { position: relative; width: 560px; height: 560px; }
+  #board { display: grid; grid-template-columns: repeat(8, 70px); grid-template-rows: repeat(8, 70px); width: 560px; height: 560px; user-select: none; }
+  .sq { position: relative; display: flex; align-items: center; justify-content: center; cursor: pointer; font-size: 46px; line-height: 1; }
+  .sq .lbl { position: absolute; left: 4px; bottom: 2px; font-size: 10px; color: #555; }
+  .w { color: #fff; text-shadow: -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000; }
+  .b { color: #000; }
+  #arrow { position: absolute; left: 0; top: 0; pointer-events: none; }
+  #info { font-size: 16px; margin: 12px 0; min-height: 24px; text-align: center; max-width: 560px; }
+  .bar { margin: 4px 0; }
+  button { margin: 0 4px; padding: 6px 14px; font-size: 14px; cursor: pointer; }
+  #bookinfo { font-size: 13px; color: #666; margin-top: 8px; min-height: 18px; }
+</style>
+</head>
+<body>
+
+<div id="wrap">
+  <div id="board"></div>
+  <svg id="arrow" width="560" height="560"></svg>
+</div>
+<div id="info"></div>
+<div class="bar">
+  <button id="hintBtn">Hint (BNM)</button>
+  <button id="undoBtn">Undo</button>
+  <button id="flipBtn">Flip</button>
+  <button id="newBtn">New game</button>
+</div>
+<div class="bar">
+  <label>Opening book (optional PGN file): <input type="file" id="pgn" accept=".pgn,text/plain"></label>
+</div>
+<div id="bookinfo"></div>
+
+<script>
+// ---------- constants ----------
+const W = 1, B = -1;
+const P = 1, N = 2, BI = 3, R = 4, Q = 5, K = 6;
+const FILES = "abcdefgh";
+const KN = [[1,2],[2,1],[-1,2],[-2,1],[1,-2],[2,-1],[-1,-2],[-2,-1]];
+const DIAG = [[1,1],[1,-1],[-1,1],[-1,-1]];
+const LINE = [[1,0],[-1,0],[0,1],[0,-1]];
+const SECONDS = 2;
+const CASTLE_LOSS = {60: 3, 63: 1, 56: 2, 4: 12, 7: 4, 0: 8};
+const VALUE = [0, 100, 320, 330, 500, 900, 0];
+const GLYPH = {1: "♟", 2: "♞", 3: "♝", 4: "♜", 5: "♛", 6: "♚"};
+const MATE = 100000;
+const EXACT = 0, LOWER = 1, UPPER = 2;
+const TIME_UP = {};
+
+// ---------- lookup tables ----------
+const on = (r, c) => r >= 0 && r < 8 && c >= 0 && c < 8;
+
+function stepsFrom(sq, steps) {
+  const r = sq >> 3, c = sq & 7, out = [];
+  for (const [dr, dc] of steps) if (on(r + dr, c + dc)) out.push((r + dr) * 8 + c + dc);
+  return out;
+}
+function raysFrom(sq, dirs) {
+  const rays = [];
+  for (const [dr, dc] of dirs) {
+    let r = sq >> 3, c = sq & 7;
+    const ray = [];
+    while (on(r + dr, c + dc)) { r += dr; c += dc; ray.push(r * 8 + c); }
+    if (ray.length) rays.push(ray);
+  }
+  return rays;
+}
+const range64 = f => Array.from({length: 64}, (_, s) => f(s));
+const KNIGHT_TO = range64(s => stepsFrom(s, KN));
+const KING_TO = range64(s => stepsFrom(s, DIAG.concat(LINE)));
+const DIAG_RAYS = range64(s => raysFrom(s, DIAG));
+const LINE_RAYS = range64(s => raysFrom(s, LINE));
+const QUEEN_RAYS = range64(s => DIAG_RAYS[s].concat(LINE_RAYS[s]));
+const PAWN_FROM = {
+  [W]: range64(s => stepsFrom(s, [[W, -1], [W, 1]])),
+  [B]: range64(s => stepsFrom(s, [[B, -1], [B, 1]])),
+};
+
+function tables(endgame) {
+  const t = Array.from({length: 13}, () => new Array(64).fill(0));
+  for (let sq = 0; sq < 64; sq++) {
+    const row = sq >> 3, col = sq & 7;
+    const dist = Math.abs(row - 3.5) + Math.abs(col - 3.5);
+    const bonus = {
+      [P]: (6 - row) * (endgame ? 15 : 6) - dist * 3,
+      [N]: 30 - dist * 12,
+      [BI]: 20 - dist * 6,
+      [R]: row === 1 ? 20 : 0,
+      [Q]: 10 - dist * 3,
+      [K]: endgame ? 30 - dist * 10 : (row - 6) * 20 + Math.abs(col - 3.5) * 8,
+    };
+    for (const kind of [P, N, BI, R, Q, K]) {
+      const v = Math.trunc(VALUE[kind] + bonus[kind]);
+      t[6 + kind][sq] = v;
+      t[6 - kind][sq ^ 56] = -v;
+    }
+  }
+  return t;
+}
+const MID = tables(false), END = tables(true);
+
+// ---------- positions ----------
+function initial() {
+  const back = [R, N, BI, Q, K, BI, N, R];
+  const b = [...back.map(p => -p), ...Array(8).fill(-P), ...Array(32).fill(0),
+             ...Array(8).fill(P), ...back];
+  return {b, turn: W, castle: 15, ep: -1};
+}
+function name(sq) { return FILES[sq & 7] + (8 - (sq >> 3)); }
+function keyOf(s) { return s.b.join(",") + "|" + s.turn + "|" + s.castle + "|" + s.ep; }
+const mkey = m => m.join(",");
+
+function attacked(b, sq, by) {
+  for (const x of PAWN_FROM[by][sq]) if (b[x] === by * P) return true;
+  for (const x of KNIGHT_TO[sq]) if (b[x] === by * N) return true;
+  for (const x of KING_TO[sq]) if (b[x] === by * K) return true;
+  const queen = by * Q;
+  for (const [rays, slider] of [[DIAG_RAYS[sq], by * BI], [LINE_RAYS[sq], by * R]]) {
+    for (const ray of rays) {
+      for (const x of ray) {
+        const p = b[x];
+        if (p) {
+          if (p === slider || p === queen) return true;
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function inCheck(s, side) {
+  const k = s.b.indexOf(side * K);
+  return k >= 0 && attacked(s.b, k, -side);
+}
+
+function pseudo(s, captures = false) {
+  const b = s.b, t = s.turn, moves = [];
+  for (let sq = 0; sq < 64; sq++) {
+    const kind = b[sq] * t;
+    if (kind <= 0) continue;
+    if (kind === P) {
+      const y = sq - 8 * t;
+      const targets = [];
+      for (const x of PAWN_FROM[-t][sq]) if (b[x] * t < 0 || x === s.ep) targets.push(x);
+      if (!b[y]) {
+        const last = y < 8 || y > 55;
+        if (!captures || last) {
+          targets.push(y);
+          const startRow = t === W ? (sq >= 48 && sq < 56) : (sq >= 8 && sq < 16);
+          if (startRow && !b[y - 8 * t]) targets.push(y - 8 * t);
+        }
+      }
+      for (const to of targets) {
+        if (to < 8 || to > 55) for (const promo of [Q, R, BI, N]) moves.push([sq, to, promo]);
+        else moves.push([sq, to, 0]);
+      }
+    } else if (kind === N || kind === K) {
+      for (const to of (kind === N ? KNIGHT_TO : KING_TO)[sq]) {
+        const v = b[to] * t;
+        if (v < 0 || (v === 0 && !captures)) moves.push([sq, to, 0]);
+      }
+    } else {
+      const rays = kind === BI ? DIAG_RAYS : kind === R ? LINE_RAYS : QUEEN_RAYS;
+      for (const ray of rays[sq]) {
+        for (const to of ray) {
+          const v = b[to] * t;
+          if (v) {
+            if (v < 0) moves.push([sq, to, 0]);
+            break;
+          }
+          if (!captures) moves.push([sq, to, 0]);
+        }
+      }
+    }
+  }
+  if (!captures && s.castle) {
+    const home = t === W ? 60 : 4;
+    const short = t === W ? 1 : 4, long = t === W ? 2 : 8;
+    if (b[home] === t * K && (s.castle & (short | long)) && !attacked(b, home, -t)) {
+      if ((s.castle & short) && b[home + 3] === t * R && !(b[home + 1] || b[home + 2])
+          && !attacked(b, home + 1, -t)) moves.push([home, home + 2, 0]);
+      if ((s.castle & long) && b[home - 4] === t * R && !(b[home - 1] || b[home - 2] || b[home - 3])
+          && !attacked(b, home - 1, -t)) moves.push([home, home - 2, 0]);
+    }
+  }
+  return moves;
+}
+
+// Returns a new position after move m; the original is untouched.
+function make(s, m) {
+  const [frm, to, promo] = m;
+  const b = s.b.slice(), t = s.turn, piece = b[frm], kind = Math.abs(piece);
+  let ep = -1;
+  b[frm] = 0;
+  b[to] = promo ? t * promo : piece;
+  if (kind === P) {
+    if (to === s.ep) b[to + 8 * t] = 0;
+    else if (Math.abs(to - frm) === 16) ep = (to + frm) >> 1;
+  } else if (kind === K && Math.abs(to - frm) === 2) {
+    const [rf, rt] = to > frm ? [frm + 3, frm + 1] : [frm - 4, frm - 1];
+    b[rt] = b[rf];
+    b[rf] = 0;
+  }
+  const castle = s.castle & ~(CASTLE_LOSS[frm] || 0) & ~(CASTLE_LOSS[to] || 0);
+  return {b, turn: -t, castle, ep};
+}
+
+function legalMoves(s) {
+  return pseudo(s, false).filter(m => !inCheck(make(s, m), s.turn));
+}
+
+// ---------- evaluation ----------
+// Middlegame and endgame scores are blended by how much material is left.
+function evaluate(s) {
+  let mg = 0, eg = 0, material = 0;
+  for (let sq = 0; sq < 64; sq++) {
+    const p = s.b[sq];
+    if (p) {
+      mg += MID[p + 6][sq];
+      eg += END[p + 6][sq];
+      material += VALUE[Math.abs(p)];
+    }
+  }
+  const ph = Math.min(material, 6400) / 6400;
+  return Math.trunc(s.turn * (mg * ph + eg * (1 - ph))) + 10;
+}
+
+// ---------- search ----------
+// The engine keeps its transposition table between hints, so earlier work is reused.
+const BRAIN = {table: new Map(), deadline: 0, nodes: 0, killers: new Map(), history: new Map(), seen: new Set()};
+
+function tick() {
+  BRAIN.nodes++;
+  if (!(BRAIN.nodes & 1023) && Date.now() > BRAIN.deadline) throw TIME_UP;
+}
+
+function order(s, moves, first, ply) {
+  const b = s.b;
+  const killers = BRAIN.killers.get(ply) || [];
+  const scored = moves.map(m => {
+    const mk = mkey(m);
+    let sc;
+    const victim = b[m[1]];
+    if (mk === first) sc = 1e9;
+    else if (victim) sc = 1e8 + 10 * VALUE[Math.abs(victim)] - VALUE[Math.abs(b[m[0]])];
+    else if (m[2]) sc = 1e7 + m[2];
+    else if (killers.includes(mk)) sc = 1e6;
+    else sc = BRAIN.history.get(mk) || 0;
+    return [sc, m];
+  });
+  scored.sort((x, y) => y[0] - x[0]);
+  return scored.map(x => x[1]);
+}
+
+function quiesce(s, alpha, beta, ply) {
+  tick();
+  const side = s.turn;
+  const checked = ply < 40 && inCheck(s, side);
+  let stand = 0;
+  if (!checked) {
+    stand = evaluate(s);
+    if (stand >= beta || ply >= 40) return stand;
+    alpha = Math.max(alpha, stand);
+  }
+  const moves = checked ? pseudo(s, false) : pseudo(s, true);
+  let anyLegal = false;
+  for (const m of order(s, moves, null, ply)) {
+    // skip captures that cannot possibly raise alpha
+    if (!checked && !m[2] && stand + VALUE[Math.abs(s.b[m[1]])] + 200 < alpha) continue;
+    const n = make(s, m);
+    if (inCheck(n, side)) continue;
+    anyLegal = true;
+    const score = -quiesce(n, -beta, -alpha, ply + 1);
+    if (score >= beta) return score;
+    alpha = Math.max(alpha, score);
+  }
+  if (checked && !anyLegal) return -MATE + ply;
+  return alpha;
+}
+
+function search(s, depth, alpha, beta, ply, canPass = true) {
+  const hk = keyOf(s);
+  if (BRAIN.seen.has(hk)) return 0;  // repetition is a draw
+  const side = s.turn;
+  const checked = inCheck(s, side);
+  if (checked && ply < 30) depth++;  // never stop in the middle of a check
+  if (depth <= 0 || ply >= 40) return quiesce(s, alpha, beta, ply);
+  tick();
+
+  let first = null;
+  const entry = BRAIN.table.get(hk);
+  if (entry) {
+    let [d, flag, score, firstMove] = entry;
+    first = firstMove;
+    if (score > MATE - 1000) score -= ply;
+    else if (score < 1000 - MATE) score += ply;
+    if (d >= depth && (flag === EXACT || (flag === LOWER && score >= beta)
+                       || (flag === UPPER && score <= alpha))) return score;
+  }
+
+  const staticScore = checked ? 0 : evaluate(s);
+  const narrow = beta - alpha === 1 && !checked && Math.abs(beta) < MATE - 1000;
+  // already far ahead near the leaves: stop here
+  if (narrow && depth <= 3 && staticScore - 120 * depth >= beta) return staticScore;
+
+  // null move: if passing is still good enough, this line needs little work
+  if (canPass && !checked && depth >= 3 && beta < MATE - 1000 && staticScore >= beta
+      && s.b.some(p => p * side === N || p * side === BI || p * side === R || p * side === Q)) {
+    const nullState = {b: s.b, turn: -side, castle: s.castle, ep: -1};
+    BRAIN.seen.add(hk);
+    const score = -search(nullState, depth - 3 - Math.trunc(depth / 4), -beta, -beta + 1, ply + 1, false);
+    BRAIN.seen.delete(hk);
+    if (score >= beta) return beta;
+  }
+
+  let best = -MATE * 2, bestKey = null;
+  const start = alpha;
+  let tried = 0;
+  BRAIN.seen.add(hk);
+  for (const m of order(s, pseudo(s, false), first, ply)) {
+    const mk = mkey(m);
+    const quiet = !s.b[m[1]] && !m[2];
+    const n = make(s, m);
+    if (inCheck(n, side)) continue;
+    tried++;
+    // very late quiet move close to the leaves
+    if (narrow && quiet && depth <= 3 && tried > 4 + 3 * depth * depth
+        && best > 1000 - MATE && !inCheck(n, -side)) continue;
+
+    let score;
+    if (tried === 1) {
+      score = -search(n, depth - 1, -beta, -alpha, ply + 1);
+    } else {
+      // late quiet moves get a shallower first look
+      let cut = 0;
+      if (quiet && tried > 3 && depth >= 3 && !checked) {
+        cut = Math.min(depth - 2, Math.trunc(0.8 + Math.log(depth) * Math.log(tried) / 2.5));
+      }
+      score = -search(n, depth - 1 - cut, -alpha - 1, -alpha, ply + 1);
+      if (score > alpha && (cut || score < beta)) {
+        score = -search(n, depth - 1, -beta, -alpha, ply + 1);
+      }
+    }
+    if (score > best) { best = score; bestKey = mk; }
+    if (score > alpha) alpha = score;
+    if (alpha >= beta) {
+      if (quiet) {
+        const prev = BRAIN.killers.get(ply) || [];
+        BRAIN.killers.set(ply, [mk, ...prev.slice(0, 1)]);
+        BRAIN.history.set(mk, (BRAIN.history.get(mk) || 0) + depth * depth);
+      }
+      break;
+    }
+  }
+  BRAIN.seen.delete(hk);
+  if (!tried) return checked ? -MATE + ply : 0;
+
+  const flag = best >= beta ? LOWER : best <= start ? UPPER : EXACT;
+  let stored = best;
+  if (best > MATE - 1000) stored += ply;
+  else if (best < 1000 - MATE) stored -= ply;
+  BRAIN.table.set(hk, [depth, flag, stored, bestKey]);
+  return best;
+}
+
+// Returns {m, depth}, or null if there are no legal moves.
+// played = keys of earlier positions in this game (repeating them counts as a draw).
+function bestMove(s, seconds = SECONDS, played = []) {
+  const start = Date.now();
+  BRAIN.deadline = start + seconds * 1000;
+  BRAIN.nodes = 0;
+  BRAIN.killers = new Map();
+  BRAIN.seen = new Set([...played, keyOf(s)]);
+  if (BRAIN.table.size > 800000) BRAIN.table.clear();
+
+  let moves = order(s, legalMoves(s), null, 0);
+  if (!moves.length) return null;
+  let best = moves[0], done = 0;
+  if (moves.length === 1) return {m: best, depth: 0};
+  try {
+    for (let depth = 1; depth < 40; depth++) {
+      let alpha = -MATE * 2, bm = null;
+      for (let i = 0; i < moves.length; i++) {
+        const m = moves[i];
+        const n = make(s, m);
+        let score;
+        if (i === 0) {
+          score = -search(n, depth - 1, -MATE * 2, -alpha, 1);
+        } else {
+          score = -search(n, depth - 1, -alpha - 1, -alpha, 1);
+          if (score > alpha) score = -search(n, depth - 1, -MATE * 2, -alpha, 1);
+        }
+        if (bm === null || score > alpha) { alpha = score; bm = m; }
+      }
+      best = bm;
+      done = depth;
+      moves = [best, ...moves.filter(m => m !== best)];
+      if (Math.abs(alpha) > MATE - 1000) break;             // forced mate found
+      if (Date.now() - start > seconds * 1000 * 0.6) break; // next depth would not finish
+    }
+  } catch (e) {
+    if (e !== TIME_UP) throw e;
+  }
+  return {m: best, depth: done};
+}
+
+// ---------- opening book from PGN ----------
+function parseSan(s, san) {
+  try {
+    san = san.replace(/[+#!?]+$/, "").replace(/0/g, "O");
+    if (san === "O-O" || san === "O-O-O") {
+      const home = s.turn === W ? 60 : 4;
+      const to = home + (san === "O-O" ? 2 : -2);
+      return legalMoves(s).find(m => m[0] === home && m[1] === to && !m[2]) || null;
+    }
+    let promo = 0;
+    if (san.includes("=")) {
+      const parts = san.split("=");
+      san = parts[0];
+      promo = {N: N, B: BI, R: R, Q: Q}[parts[1][0]] || 0;
+    }
+    const kind = {N: N, B: BI, R: R, Q: Q, K: K}[san[0]] || P;
+    const target = san.slice(-2);
+    const hint = san.slice(kind !== P ? 1 : 0, -2).replace(/x/g, "");
+    for (const m of pseudo(s)) {
+      if (name(m[1]) === target && Math.abs(s.b[m[0]]) === kind && m[2] === promo
+          && [...hint].every(ch => name(m[0]).includes(ch))
+          && !inCheck(make(s, m), s.turn)) return m;
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function addGame(moveText, result, book, cache, plies) {
+  let s = initial();
+  const tokens = moveText.replace(/\{[^}]*\}|\$\d+|\d+\.+/g, " ").split(/\s+/).filter(Boolean);
+  for (const san of tokens.slice(0, plies)) {
+    const key = keyOf(s);
+    const ck = key + "#" + san;
+    if (!cache.has(ck)) cache.set(ck, parseSan(s, san));
+    const m = cache.get(ck);
+    if (!m) break;
+    const points = result === "1-0" ? (s.turn === W ? 1 : 0)
+                 : result === "0-1" ? (s.turn === B ? 1 : 0) : 0.5;
+    let bk = book.get(key);
+    if (!bk) { bk = new Map(); book.set(key, bk); }
+    const k2 = mkey(m);
+    let st = bk.get(k2);
+    if (!st) { st = {m, n: 0, p: 0}; bk.set(k2, st); }
+    st.n++;
+    st.p += points;
+    s = make(s, m);
+  }
+}
+
+function readPgn(text, maxGames = 5000, plies = 20) {
+  const book = new Map(), cache = new Map();
+  let games = 0, result = "*", buf = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (raw.startsWith("[")) {
+      if (buf.length) {
+        addGame(buf.join(" "), result, book, cache, plies);
+        games++;
+        buf = [];
+        if (games >= maxGames) break;
+      }
+      if (line.startsWith("[Result ")) result = line.split('"')[1];
+    } else if (line) {
+      buf.push(line);
+    }
+  }
+  if (buf.length && games < maxGames) {
+    addGame(buf.join(" "), result, book, cache, plies);
+    games++;
+  }
+  return {book, games};
+}
+
+// ---------- user interface ----------
+const $ = id => document.getElementById(id);
+const app = {
+  history: [initial()],
+  selected: null,
+  arrow: null,
+  flipped: false,
+  book: new Map(),
+};
+const cur = () => app.history[app.history.length - 1];
+const setInfo = t => { $("info").textContent = t; };
+
+function render() {
+  const s = cur();
+  const legal = legalMoves(s);
+  const targets = app.selected === null ? [] : legal.filter(m => m[0] === app.selected).map(m => m[1]);
+  const boardEl = $("board");
+  boardEl.innerHTML = "";
+  for (let d = 0; d < 64; d++) {
+    const sq = app.flipped ? 63 - d : d;
+    const div = document.createElement("div");
+    div.className = "sq";
+    let bg = ((sq >> 3) + (sq & 7)) % 2 === 0 ? "#f0d9b5" : "#b58863";
+    if (sq === app.selected) bg = "#f6f669";
+    else if (targets.includes(sq)) bg = "#9bc47a";
+    div.style.background = bg;
+    const lbl = document.createElement("span");
+    lbl.className = "lbl";
+    lbl.textContent = name(sq);
+    div.appendChild(lbl);
+    const p = s.b[sq];
+    if (p) {
+      const g = document.createElement("span");
+      g.className = p > 0 ? "w" : "b";
+      g.textContent = GLYPH[Math.abs(p)];
+      div.appendChild(g);
+    }
+    div.onclick = () => click(sq);
+    boardEl.appendChild(div);
+  }
+  drawArrow();
+  if (!legal.length) setInfo(inCheck(s, s.turn) ? "Checkmate!" : "Stalemate.");
+  else setInfo(`${s.turn === W ? "White" : "Black"} to move. Click a piece, then a square.`);
+}
+
+function drawArrow() {
+  const svg = $("arrow");
+  svg.innerHTML = "";
+  if (!app.arrow) return;
+  const pos = sq => {
+    const d = app.flipped ? 63 - sq : sq;
+    return [(d & 7) * 70 + 35, (d >> 3) * 70 + 35];
+  };
+  const [f, t] = app.arrow;
+  const [x1, y1] = pos(f), [x2, y2] = pos(t);
+  const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+  const ux = (x2 - x1) / len, uy = (y2 - y1) / len;
+  const bx = x2 - ux * 22, by = y2 - uy * 22;
+  const px = -uy * 10, py = ux * 10;
+  svg.innerHTML =
+    `<line x1="${x1}" y1="${y1}" x2="${bx}" y2="${by}" stroke="#2a7de1" stroke-width="8" stroke-linecap="round" opacity="0.85"/>` +
+    `<polygon points="${x2},${y2} ${bx + px},${by + py} ${bx - px},${by - py}" fill="#2a7de1" opacity="0.85"/>`;
+}
+
+function click(sq) {
+  const s = cur();
+  const options = legalMoves(s).filter(m => m[0] === app.selected && m[1] === sq);
+  if (options.length) {
+    let m = options[0];
+    if (m[2]) {
+      const ans = (prompt("Promote to: q, r, b or n?") || "q").toLowerCase();
+      const want = {q: Q, r: R, b: BI, n: N}[ans[0]] || Q;
+      m = options.find(o => o[2] === want) || options[0];
+    }
+    app.history.push(make(s, m));
+    app.selected = null;
+    app.arrow = null;
+  } else {
+    app.selected = s.b[sq] * s.turn > 0 ? sq : null;
+  }
+  render();
+}
+
+function hint() {
+  const s = cur();
+  if (!legalMoves(s).length) return;
+  setInfo("Thinking...");
+  setTimeout(() => {
+    const bk = app.book.get(keyOf(s));
+    const known = bk ? [...bk.values()].filter(v => v.n >= 3) : [];
+    let m, why;
+    if (known.length) {
+      // smoothed win rate, so a rare lucky move does not win
+      let best = null, bestScore = -1;
+      for (const v of known) {
+        const sc = (v.p + 5) / (v.n + 10);
+        if (sc > bestScore) { bestScore = sc; best = v; }
+      }
+      m = best.m;
+      why = `book: ${best.n} games, scored ${Math.round(100 * best.p / best.n)}%`;
+    } else {
+      const played = app.history.slice(0, -1).map(keyOf);
+      const r = bestMove(s, SECONDS, played);
+      m = r.m;
+      why = `calculated, depth ${r.depth}`;
+    }
+    app.arrow = m;
+    render();
+    setInfo(`BNM: ${name(m[0])} → ${name(m[1])}${m[2] ? " = " + GLYPH[m[2]] : ""}  (${why})`);
+  }, 30);
+}
+
+$("hintBtn").onclick = hint;
+$("undoBtn").onclick = () => {
+  if (app.history.length > 1) app.history.pop();
+  app.selected = null;
+  app.arrow = null;
+  render();
+};
+$("flipBtn").onclick = () => { app.flipped = !app.flipped; render(); };
+$("newBtn").onclick = () => {
+  app.history = [initial()];
+  app.selected = null;
+  app.arrow = null;
+  render();
+};
+$("pgn").onchange = e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  $("bookinfo").textContent = "Loading games, this can take a while...";
+  const reader = new FileReader();
+  reader.onload = () => {
+    setTimeout(() => {
+      const r = readPgn(reader.result);
+      app.book = r.book;
+      $("bookinfo").textContent = `Positions learned: ${r.book.size} (from ${r.games} games)`;
+    }, 30);
+  };
+  reader.readAsText(file);
+};
+
+render();
+</script>
+</body>
+</html>
